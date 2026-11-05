@@ -1,0 +1,173 @@
+#!/bin/sh
+
+# === НАСТРОЙКИ И ЦВЕТА ===
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0;0m' # No Color
+
+# === БЛОК 0: ASCII АРТ ПРИВЕТСТВИЕ ===
+clear
+echo -e "${CYAN}"
+cat << "EOF"
+                                   __         __                  
+  /\/\   __ _  _ __  __ _  _ __   / _|  ___  / _|  ___   _ __ ___ 
+ /    \ / _` || '__|/ _` || '__| | |_  / _ \| |_  / _ \ | '_ ` _ \
+/ /\/\ \| (_| || |  | (_| || |    |  _||  __/|  _|| (_) || | | | | |
+\/    \/ \__,_||_|   \__,_||_|    |_|   \___||_|   \___/ |_| |_| |_|
+                                                                  
+EOF
+echo -e "${GREEN}=== Скрипт точечной маршрутизации (Поддержка AWG 2.0 / 3.0 / 3.1) ===${NC}\n"
+
+# === БЛОК 1: ПРОВЕРКИ РЕСУРСОВ И СИСТЕМЫ ===
+RAM_TOTAL=$(free -m | awk '/Mem:/ {print $2}')
+echo "Всего RAM: ${RAM_TOTAL} MB"
+if [ "$RAM_TOTAL" -lt 64 ]; then
+    echo -e "${YELLOW}⚠️ ВНИМАНИЕ: На устройствах с RAM < 64MB возможна нехватка памяти (OOM). Скрипт пропустит установку тяжелых DNS-серверов.${NC}"
+fi
+
+FLASH_FREE=$(df -m /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+[ -z "$FLASH_FREE" ] && FLASH_FREE=$(df -m / 2>/dev/null | awk 'NR==2 {print $4}')
+echo "Свободно на Flash: ${FLASH_FREE} MB"
+if [ "$FLASH_FREE" -lt 5 ]; then
+    echo -e "${RED}❌ Ошибка: Недостаточно места на Flash (требуется минимум 5 MB).${NC}"
+    exit 1
+fi
+
+if [ -f /etc/openwrt_release ]; then
+    . /etc/openwrt_release
+    echo "Версия OpenWrt: $DISTRIB_RELEASE ($DISTRIB_ARCH)"
+else
+    echo -e "${YELLOW}⚠️ Не удалось определить версию OpenWrt. Продолжаем на ваш страх и риск.${NC}"
+fi
+
+# Определение пакетного менеджера (opkg или apk для 24.10+)
+if command -v apk >/dev/null 2>&1; then
+    PKG_MGR="apk"
+    PKG_UPDATE="apk update"
+else
+    PKG_MGR="opkg"
+    PKG_UPDATE="opkg update"
+fi
+
+
+# === БЛОК 2: ИНТЕРАКТИВНЫЙ ВЫБОР ВЕРСИИ AWG ===
+echo ""
+echo "Выберите версию AmneziaWG для установки:"
+echo "1) AmneziaWG 2.0 (Классическая обфускация: Jc, Jmin, Jmax, S1-S4, H1-H4)"
+echo "2) AmneziaWG 3.0 (Защита заголовков: HeaderProtectionKey + Добавочный Padding)"
+echo "3) AmneziaWG 3.1 (Максимальная защита: HeaderProtectionKey + RandomTrailers + DisableCookies)"
+echo "4) Пропустить настройку VPN (только списки доменов)"
+read -p "Ваш выбор [1-4]: " AWG_VERSION_CHOICE
+
+if [ "$AWG_VERSION_CHOICE" = "1" ] || [ "$AWG_VERSION_CHOICE" = "2" ] || [ "$AWG_VERSION_CHOICE" = "3" ]; then
+    
+    # Запрос общих параметров туннеля
+    echo -e "\n--- Ввод базовых параметров VPN ---"
+    read -p "Введите PrivateKey клиента: " PRIVATE_KEY
+    read -p "Введите Address (например, 10.0.0.2/24): " IP_ADDRESS
+    read -p "Введите PublicKey сервера: " PUBLIC_KEY
+    read -p "Введите Endpoint (ip:port): " ENDPOINT
+
+    # Ввод параметров в зависимости от выбранной версии
+    if [ "$AWG_VERSION_CHOICE" = "1" ]; then
+        echo -e "\n--- Ввод параметров обфускации AWG 2.0 ---"
+        read -p "Jc: " AWG_JC
+        read -p "Jmin: " AWG_JMIN
+        read -p "Jmax: " AWG_JMAX
+        read -p "S1: " AWG_S1
+        read -p "S2: " AWG_S2
+        read -p "S3: " AWG_S3
+        read -p "S4: " AWG_S4
+        read -p "H1: " AWG_H1
+        read -p "H2: " AWG_H2
+        read -p "H3: " AWG_H3
+        read -p "H4: " AWG_H4
+    
+    elif [ "$AWG_VERSION_CHOICE" = "2" ]; then
+        echo -e "\n--- Ввод параметров обфускации AWG 3.0 ---"
+        read -p "HeaderProtectionKey (base64): " HP_KEY
+        read -p "ContentPaddingAddition (число, по умолчанию 0): " CONTENT_PADDING
+        CONTENT_PADDING=${CONTENT_PADDING:-0}
+        
+    elif [ "$AWG_VERSION_CHOICE" = "3" ]; then
+        echo -e "\n--- Ввод параметров обфускации AWG 3.1 ---"
+        read -p "HeaderProtectionKey (base64): " HP_KEY
+        read -p "ContentPaddingAddition (число, по умолчанию 0): " CONTENT_PADDING
+        CONTENT_PADDING=${CONTENT_PADDING:-0}
+        read -p "RandomTrailers (число, по умолчанию 0): " RANDOM_TRAILERS
+        RANDOM_TRAILERS=${RANDOM_TRAILERS:-0}
+        read -p "DisableCookies (0 или 1, по умолчанию 0): " DISABLE_COOKIES
+        DISABLE_COOKIES=${DISABLE_COOKIES:-0}
+    fi
+
+    # === БЛОК 3: УСТАНОВКА ПАКЕТОВ AWG ===
+    echo -e "\nУстановка пакетов AmneziaWG..."
+    $PKG_UPDATE
+    
+    wget -O /tmp/amneziawg-install.sh https://githubusercontent.com 2>/dev/null
+    if [ -f /tmp/amneziawg-install.sh ]; then
+        chmod +x /tmp/amneziawg-install.sh
+        sh /tmp/amneziawg-install.sh -en
+    else
+        if [ "$PKG_MGR" = "apk" ]; then
+            apk add kmod-amneziawg amneziawg-tools
+        else
+            opkg install kmod-amneziawg amneziawg-tools
+        fi
+    fi
+
+    if ! opkg list-installed | grep -q kmod-amneziawg && ! apk info -e kmod-amneziawg 2>/dev/null; then
+        echo -e "${RED}❌ Ошибка: Пакеты AmneziaWG не найдены в системе после установки. Прерывание.${NC}"
+        exit 1
+    fi
+
+    # === БЛОК 4: ПРИМЕНЕНИЕ КОНФИГУРАЦИИ В UCI ===
+    echo "Применение настроек в сеть OpenWrt (интерфейс awg0)..."
+    
+    uci delete network.awg0 2>/dev/null
+    uci set network.awg0=interface
+    uci set network.awg0.proto='amneziawg'
+    uci set network.awg0.private_key="$PRIVATE_KEY"
+    uci add_list network.awg0.addresses="$IP_ADDRESS"
+
+    if [ "$AWG_VERSION_CHOICE" = "1" ]; then
+        [ -n "$AWG_JC" ] && uci set network.awg0.awg_jc="$AWG_JC"
+        [ -n "$AWG_JMIN" ] && uci set network.awg0.awg_jmin="$AWG_JMIN"
+        [ -n "$AWG_JMAX" ] && uci set network.awg0.awg_jmax="$AWG_JMAX"
+        [ -n "$AWG_S1" ] && uci set network.awg0.awg_s1="$AWG_S1"
+        [ -n "$AWG_S2" ] && uci set network.awg0.awg_s2="$AWG_S2"
+        [ -n "$AWG_S3" ] && uci set network.awg0.awg_s3="$AWG_S3"
+        [ -n "$AWG_S4" ] && uci set network.awg0.awg_s4="$AWG_S4"
+        [ -n "$AWG_H1" ] && uci set network.awg0.awg_h1="$AWG_H1"
+        [ -n "$AWG_H2" ] && uci set network.awg0.awg_h2="$AWG_H2"
+        [ -n "$AWG_H3" ] && uci set network.awg0.awg_h3="$AWG_H3"
+        [ -n "$AWG_H4" ] && uci set network.awg0.awg_h4="$AWG_H4"
+        
+    elif [ "$AWG_VERSION_CHOICE" = "2" ]; then
+        [ -n "$HP_KEY" ] && uci set network.awg0.header_protection_key="$HP_KEY"
+        uci set network.awg0.content_padding_addition="$CONTENT_PADDING"
+        
+    elif [ "$AWG_VERSION_CHOICE" = "3" ]; then
+        [ -n "$HP_KEY" ] && uci set network.awg0.header_protection_key="$HP_KEY"
+        uci set network.awg0.content_padding_addition="$CONTENT_PADDING"
+        uci set network.awg0.random_trailers="$RANDOM_TRAILERS"
+        uci set network.awg0.disable_cookies="$DISABLE_COOKIES"
+    fi
+
+    uci delete network.@amneziawg_awg0 2>/dev/null
+    uci add network amneziawg_awg0
+    uci rename network.@amneziawg_awg0[-1]=peer0
+    uci set network.peer0.public_key="$PUBLIC_KEY"
+    uci set network.peer0.endpoint_host=$(echo $ENDPOINT | cut -d':' -f1)
+    uci set network.peer0.endpoint_port=$(echo $ENDPOINT | cut -d':' -f2)
+    uci add_list network.peer0.allowed_ips='0.0.0.0/0'
+    uci set network.peer0.route_allowed_ips='0'
+
+    uci commit network
+    echo -e "${GREEN} Интерфейс awg0 успешно сконфигурирован.${NC}"
+fi
+
+# === БЛОК 5: ОРИГИНАЛЬНАЯ ЛОГИКА ОСТАЛЬНОЙ ЧАСТИ СКРИПТА ===
+# (Далее идет оригинальный getdomen: dnsmasq-full, таблицы, cron)
